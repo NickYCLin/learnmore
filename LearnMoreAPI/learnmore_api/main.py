@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import wave
@@ -103,6 +104,8 @@ class WhisperSegment(BaseModel):
     _asr_anchor_source: str | None = PrivateAttr(default=None)
     _forced_lyric_alignment: bool = PrivateAttr(default=False)
     _onset_confidence: float | None = PrivateAttr(default=None)
+    _observed_words: list[WhisperWord] | None = PrivateAttr(default=None)
+    _observed_characters: list[WhisperWord] = PrivateAttr(default_factory=list)
 
 
 class WhisperWord(BaseModel):
@@ -110,6 +113,7 @@ class WhisperWord(BaseModel):
     start: float
     end: float
     text: str
+    _acoustic_confidence: float | None = PrivateAttr(default=None)
 
 
 class TranscribeYouTubeResponse(BaseModel):
@@ -120,6 +124,7 @@ class TranscribeYouTubeResponse(BaseModel):
     durationSeconds: float | None
     segments: list[WhisperSegment]
     _vocals_path: Path | None = PrivateAttr(default=None)
+    _independent_asr: list[WhisperSegment] = PrivateAttr(default_factory=list)
 
 
 class SeparateYouTubeRequest(BaseModel):
@@ -898,6 +903,7 @@ def convert_whisperx_segments(aligned_segments_raw: list[Any]) -> list[WhisperSe
         end = safe_float(raw_segment.get("end"), start + 0.5)
         words: list[WhisperWord] = []
         onset_confidence = None
+        observed_words = []
         for raw_word in raw_segment.get("words") or []:
             if not isinstance(raw_word, dict):
                 continue
@@ -920,6 +926,11 @@ def convert_whisperx_segments(aligned_segments_raw: list[Any]) -> list[WhisperSe
                     text=word_text,
                 )
             )
+            if (
+                0 <= safe_float(raw_word.get("start"), -1.0) < safe_float(raw_word.get("end"), -1.0) < math.inf
+                and 0 <= safe_float(raw_word.get("score"), -1.0) <= 1
+            ):
+                observed_words.append(words[-1])
             word_index += 1
         if words:
             start = words[0].start
@@ -932,8 +943,31 @@ def convert_whisperx_segments(aligned_segments_raw: list[Any]) -> list[WhisperSe
             words=words,
         )
         converted_segment._onset_confidence = onset_confidence
+        converted_segment._observed_words = observed_words
+        converted_segment._observed_characters = read_whisperx_character_times(raw_segment.get("chars"))
         converted.append(converted_segment)
     return converted
+
+
+def read_whisperx_character_times(raw_characters: Any) -> list[WhisperWord]:
+    if not isinstance(raw_characters, list):
+        return []
+    characters: list[WhisperWord] = []
+    for raw in raw_characters:
+        if not isinstance(raw, dict) or not isinstance(raw.get("char"), str):
+            return []
+        char = raw["char"]
+        if not normalize_alignment_script(char):
+            continue
+        start = safe_float(raw.get("start"), -1.0)
+        end = safe_float(raw.get("end"), -1.0)
+        score = safe_float(raw.get("score"), -1.0)
+        if not (0 <= start < end < math.inf and 0 <= score <= 1):
+            return []
+        unit = WhisperWord(index=len(characters) + 1, start=start, end=end, text=char)
+        unit._acoustic_confidence = score
+        characters.append(unit)
+    return characters
 
 
 def align_lyric_lines_audio_file_with_whisperx(
@@ -941,10 +975,10 @@ def align_lyric_lines_audio_file_with_whisperx(
     lyric_lines: list[HighAccuracyLyricLine],
     language: str,
     settings: Settings,
-) -> tuple[list[WhisperSegment], float | None]:
+) -> tuple[list[WhisperSegment], float | None, list[WhisperSegment]]:
     usable_lines = [line for line in lyric_lines if line.japanese.strip()]
     if not usable_lines:
-        return [], None
+        return [], None, []
 
     try:
         import whisperx
@@ -959,9 +993,11 @@ def align_lyric_lines_audio_file_with_whisperx(
     audio = whisperx.load_audio(str(audio_path))
     audio_duration = round(float(len(audio)) / 16000.0, 3) if len(audio) else None
     duration = audio_duration or asr_duration
+    if duration is not None:
+        asr_aligned = recover_acoustic_alignment(usable_lines, asr_aligned, asr_segments, duration)
     transcript = build_whisperx_lyric_transcript(usable_lines, duration, asr_aligned)
     if not transcript:
-        return [], duration
+        return [], duration, asr_segments
 
     try:
         aligned = whisperx.align(
@@ -986,7 +1022,7 @@ def align_lyric_lines_audio_file_with_whisperx(
 
     refined = refine_lyric_segments_with_asr_word_anchors(converted, usable_lines, asr_segments, asr_aligned)
     mark_internal_forced_lyric_alignment_segments(refined, usable_lines)
-    return refined, duration
+    return refined, duration, asr_segments
 
 
 def mark_internal_forced_lyric_alignment_segments(
@@ -1828,6 +1864,11 @@ def high_accuracy_align_sync(request: HighAccuracyAlignRequest, settings: Settin
         except (OSError, ValueError, subprocess.SubprocessError):
             supplemental_unavailable = True
         transcript.model += "+qwen3-asr-unavailable" if supplemental_unavailable else "+qwen3-asr-evidence"
+    independent_asr = transcript._independent_asr if "+whisperx-lyrics" in transcript.model else transcript.segments
+    if transcript.durationSeconds is not None:
+        aligned = recover_acoustic_alignment(
+            lyric_lines, aligned, independent_asr, transcript.durationSeconds, whisperx="+whisperx" in transcript.model
+        )
     matched_count = sum(1 for line in aligned if is_reliable_audio_alignment(line))
     return HighAccuracyAlignResponse(
         songUid=request.songUid,
@@ -1877,9 +1918,12 @@ def transcribe_youtube_vocals_stem_sync(
         raise RuntimeError("UVR separation did not produce a vocals stem.")
 
     vocals_path = Path(vocals.path)
+    independent_asr: list[WhisperSegment] = []
     if lyric_lines:
         try:
-            segments, duration = align_lyric_lines_audio_file_with_whisperx(vocals_path, lyric_lines, language, settings)
+            segments, duration, independent_asr = align_lyric_lines_audio_file_with_whisperx(
+                vocals_path, lyric_lines, language, settings
+            )
             model = f"{settings.whisper_model}+vocals-stem+whisperx-lyrics+asr-refined"
         except RuntimeError:
             if "kotoba-whisper" in settings.whisper_model.lower():
@@ -1899,6 +1943,7 @@ def transcribe_youtube_vocals_stem_sync(
         segments=segments,
     )
     response._vocals_path = vocals_path
+    response._independent_asr = independent_asr
     return response
 
 
@@ -2460,6 +2505,210 @@ def align_high_accuracy_lyrics_to_whisper(
         completed.append(aligned)
 
     return enforce_monotonic_times(completed, duration)
+
+
+def alignment_centisecond(start: float) -> int:
+    # Match the site's Math.Round(start, 2, MidpointRounding.AwayFromZero).
+    fraction, whole = math.modf(start * 100)
+    return int(whole) + (fraction >= 0.5)
+
+
+def acoustic_recovery_streams(
+    segments: list[WhisperSegment],
+    characters: bool,
+) -> list[tuple[str, list[WhisperWord]]]:
+    streams: list[tuple[str, list[WhisperWord]]] = []
+    run: list[WhisperSegment] = []
+    for segment in segments:
+        units = segment._observed_characters if characters else segment._observed_words
+        if units is None:
+            units = segment.words
+        # Do not concatenate observed units across an unobserved portion of the transcript.
+        observed = normalize_alignment_script("".join(word.text for word in units))
+        if not observed or observed != normalize_alignment_script(segment.text):
+            if run:
+                streams.append(acoustic_recovery_stream(run, characters))
+                run = []
+            continue
+        run.append(segment.model_copy(update={"words": units}))
+    if run:
+        streams.append(acoustic_recovery_stream(run, characters))
+    return streams
+
+
+def acoustic_recovery_stream(
+    run: list[WhisperSegment],
+    characters: bool,
+) -> tuple[str, list[WhisperWord]]:
+    if not characters:
+        index = build_word_alignment_index(run)
+        return index["stream"], index["charToWord"]
+    parts = [
+        (normalize_alignment_script(unit.text), unit)
+        for segment in run for unit in segment.words
+    ]
+    return "".join(text for text, _ in parts), [unit for text, unit in parts for _ in text]
+
+
+def exact_acoustic_candidates(
+    lyric: HighAccuracyLyricLine,
+    words: list[tuple[str, list[WhisperWord]]],
+    characters: list[tuple[str, list[WhisperWord]]],
+    earliest: float,
+    latest: float,
+    left: AlignedLyricLine | None,
+    right: AlignedLyricLine | None,
+    duration: float,
+) -> list[AlignedLyricLine]:
+    targets = [(normalize_for_alignment(lyric.japanese), words, True)]
+    script = normalize_alignment_script(lyric.japanese)
+    if re.fullmatch(r"[\u3040-\u30ff\u3400-\u9fff]+", script):
+        targets.append((script, characters, False))
+    candidates: dict[tuple[float, float], AlignedLyricLine] = {}
+    for target, streams, word_indices in targets:
+        if len(target) < (2 if left is not None and right is not None else 5):
+            continue
+        for stream, mapped in streams:
+            start_pos = stream.find(target)
+            while start_pos != -1:
+                end_pos = start_pos + len(target)
+                first, last = mapped[start_pos], mapped[end_pos - 1]
+                if (
+                    earliest <= first.start <= latest
+                    and (start_pos == 0 or mapped[start_pos - 1] is not first)
+                    and (end_pos == len(mapped) or mapped[end_pos] is not last)
+                    and (left is None or follows_acoustic_anchor(left.start, left.end, first.start))
+                    and (right is None or follows_acoustic_anchor(first.start, last.end, right.start))
+                    and (word_indices or min(first._acoustic_confidence or 0, last._acoustic_confidence or 0) >= 0.70)
+                    and has_continuous_acoustic_times(mapped[start_pos:end_pos], duration)
+                ):
+                    candidates.setdefault((first.start, last.end), AlignedLyricLine(
+                        lyricId=lyric.lyricId, japanese=lyric.japanese, start=first.start, end=last.end,
+                        source="whisper_word_match", score=1.0,
+                        whisperWordStartIndex=first.index if word_indices else None,
+                        whisperWordEndIndex=last.index if word_indices else None,
+                    ))
+                start_pos = stream.find(target, start_pos + 1)
+    # Very common hooks and syllables without enough local context remain unresolved.
+    return list(candidates.values()) if len(candidates) <= 48 else []
+
+
+def has_continuous_acoustic_times(units: list[WhisperWord], duration: float) -> bool:
+    previous = None
+    for unit in units:
+        if unit is previous:
+            continue
+        if not 0 <= unit.start < unit.end <= duration:
+            return False
+        if previous is not None and not 0 <= unit.start - previous.end <= 3.0:
+            return False
+        previous = unit
+    return True
+
+
+def follows_acoustic_anchor(previous_start: float, previous_end: float, start: float) -> bool:
+    return previous_end <= start and alignment_centisecond(previous_start) < alignment_centisecond(start)
+
+
+def unique_acoustic_path(
+    candidate_layers: list[list[AlignedLyricLine]],
+) -> list[AlignedLyricLine | None]:
+    # Keep only starts that agree across all complete, non-overlapping paths through this gap.
+    if not candidate_layers:
+        return []
+    reachable = [candidate_layers[0]]
+    for layer in candidate_layers[1:]:
+        reachable.append([
+            row for row in layer
+            if any(follows_acoustic_anchor(p.start, p.end, row.start) for p in reachable[-1])
+        ])
+        if not reachable[-1]:
+            return [None] * len(candidate_layers)
+    downstream: list[AlignedLyricLine] | None = None
+    chosen: list[AlignedLyricLine | None] = []
+    for layer in reversed(reachable):
+        downstream = layer if downstream is None else [
+            row for row in layer
+            if any(follows_acoustic_anchor(row.start, row.end, n.start) for n in downstream)
+        ]
+        chosen.append(min(downstream, key=lambda row: row.end) if len({row.start for row in downstream}) == 1 else None)
+    return chosen[::-1]
+
+
+def recover_acoustic_alignment(
+    lyrics: list[HighAccuracyLyricLine],
+    aligned: list[AlignedLyricLine],
+    independent_asr: list[WhisperSegment],
+    duration: float,
+    *,
+    whisperx: bool = False,
+) -> list[AlignedLyricLine]:
+    if not math.isfinite(duration) or duration <= 0 or len(lyrics) != len(aligned):
+        return aligned
+    reliable = [
+        index for index, row in enumerate(aligned)
+        if is_reliable_audio_alignment(row) and 0 <= row.start < row.end <= duration
+    ]
+    conflicts = {
+        index for a, b in zip(reliable, reliable[1:])
+        if alignment_centisecond(aligned[a].start) >= alignment_centisecond(aligned[b].start)
+        for index in (a, b)
+    }
+    fixed = [index for index in reliable if index not in conflicts]
+    recovered = [
+        mark_acoustic_conflict(row) if index in conflicts else row
+        for index, row in enumerate(aligned)
+    ]
+    if not independent_asr or len(fixed) == len(lyrics):
+        return reject_acoustic_start_conflicts(recovered, duration)
+
+    words = acoustic_recovery_streams(independent_asr, characters=False)
+    characters = acoustic_recovery_streams(independent_asr, characters=True)
+    for left_index, right_index in zip([-1, *fixed], [*fixed, len(lyrics)], strict=True):
+        if right_index == left_index + 1:
+            continue
+        left = aligned[left_index] if left_index >= 0 else None
+        right = aligned[right_index] if right_index < len(lyrics) else None
+        # Existing context-only bridges can constrain a search, but cannot justify widening it.
+        bracketed = left is not None and right is not None and all(
+            "bridge" not in row.source and "global_context" not in row.source for row in (left, right)
+        )
+        indices: list[int] = []
+        layers: list[list[AlignedLyricLine]] = []
+        for index in range(left_index + 1, right_index):
+            lyric = lyrics[index]
+            hint = lyric.currentStart if lyric.currentStart is not None else aligned[index].start
+            earliest, latest = (left.end, right.start) if bracketed else (hint - 2.0, hint + 2.0)
+            candidates = exact_acoustic_candidates(lyric, words, characters, earliest, latest, left, right, duration)
+            if candidates:
+                indices.append(index)
+                layers.append(candidates)
+        for index, replacement in zip(indices, unique_acoustic_path(layers), strict=True):
+            if replacement is not None:
+                recovered[index] = (
+                    replacement.model_copy(update={"source": "whisperx_word_match"}) if whisperx else replacement
+                )
+
+    return reject_acoustic_start_conflicts(recovered, duration)
+
+
+def reject_acoustic_start_conflicts(
+    aligned: list[AlignedLyricLine], duration: float,
+) -> list[AlignedLyricLine]:
+    previous = -1
+    result = []
+    for row in aligned:
+        if is_reliable_audio_alignment(row):
+            if 0 <= row.start < row.end <= duration and alignment_centisecond(row.start) > previous:
+                previous = alignment_centisecond(row.start)
+            else:
+                row = mark_acoustic_conflict(row)
+        result.append(row)
+    return result
+
+
+def mark_acoustic_conflict(row: AlignedLyricLine) -> AlignedLyricLine:
+    return row.model_copy(update={"source": f"{row.source}_unverified_timing_conflict", "score": 0.0})
 
 
 def align_high_accuracy_lyrics_to_asr_sequence(
@@ -3393,9 +3642,18 @@ def find_best_segment(
     return best_index, best_score
 
 
+def normalize_alignment_script(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).lower()
+    return "".join(
+        chr(ord(char) - 0x60) if "ァ" <= char <= "ヶ" else char
+        for char in value
+        if not char.isspace() and not unicodedata.category(char).startswith("P")
+        and char not in "ー~〜"
+    )
+
+
 def normalize_for_alignment(value: str) -> str:
-    reading = japanese_reading(value)
-    return re.sub(r"[\s　、。,.!?！？「」『』（）()・…ー~〜\-\[\]]+", "", reading).lower()
+    return normalize_alignment_script(japanese_reading(unicodedata.normalize("NFKC", value)))
 
 
 def japanese_reading(value: str) -> str:
