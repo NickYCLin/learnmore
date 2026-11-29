@@ -549,7 +549,6 @@ def test_high_accuracy_align_prefers_vocals_stem(client, monkeypatch: pytest.Mon
         return (
             [segment],
             10.0,
-            [segment],
         )
 
     def fail_transcribe_original_audio(*_args, **_kwargs):
