@@ -51,6 +51,43 @@ public sealed class MusicAlignmentAuthTests
     public void RejectsUnsupportedVideoSources(string value) => Assert.Throws<MusicAutomationException>(()=>MusicAlignmentStore.VideoId(value));
 }
 
+public sealed class MusicAlignmentProjectionTests
+{
+    [Theory]
+    [InlineData(5.414, true, false)]
+    [InlineData(5.420, false, false)]
+    [InlineData(5.420, true, true)]
+    public void WebsiteRequiresEveryMatchAndDistinctProjectedStarts(
+        double secondStart, bool secondMatched, bool accepted)
+    {
+        const string video = "https://example.invalid/fixture";
+        var lyrics = new List<LyricSegment>
+        {
+            new() { LyricID = 1, Japanese = "測定一", TimeStamp = 2 },
+            new() { LyricID = 2, Japanese = "測定二", TimeStamp = 3 },
+        };
+        var snapshot = new MusicSongSnapshot("fixture", video, null, null, lyrics);
+        var starts = new[] { 5.410, secondStart };
+        var lines = lyrics.Select((line, i) => new RemoteHighAccuracyAlignmentClient.AlignedLyricLine(
+            line.LyricID, line.Japanese, starts[i], starts[i] + 0.2, "whisperx_word_match", 1, null, i, i
+        )).ToList();
+        var matches = lines.Select((line, i) => new VocalOnsetDetectionService.LyricTimingAlignment(
+            line.Japanese, lyrics[i].TimeStamp, line.Start, line.End, line.Score, i == 0 || secondMatched, i, i
+        )).ToList();
+        var response = new RemoteHighAccuracyAlignmentClient.HighAccuracyAlignResponse(
+            snapshot.SongUid, video, "ja", "fixture", 10, lines, secondMatched ? 2 : 1, 2);
+        var report = Build(snapshot, new(new(true, matches, null), response));
+
+        Assert.Equal(accepted, report.Accepted);
+        Assert.Equal(secondMatched ? 2 : 1, report.MatchedCount);
+        Assert.Equal(new[] { 2.0, 3.0 }, lyrics.Select(line => line.TimeStamp));
+        if (accepted)
+            Assert.Equal(new double?[] { 5.41, 5.42 }, report.Lines.Select(line => line.After));
+        else
+            Assert.All(report.Lines, line => Assert.Null(line.After));
+    }
+}
+
 public sealed class MusicAlignmentSqlTests : IAsyncLifetime
 {
     private string? master;
