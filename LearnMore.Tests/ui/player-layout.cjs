@@ -159,6 +159,30 @@ window.YT = { PlayerState: { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUF
             if (width === 320) check(controls.wraps, '320px: lyric actions wrap instead of shrinking');
             await page.close();
         }
+        for (const width of [390, 1874]) {
+            const { page } = await open('/Lyrics/Index?songUid=fixture-song', width);
+            const readTheme = () => page.$eval('.mika-avatar-stage', stage => ({
+                stage: getComputedStyle(stage).backgroundColor,
+                frameScheme: getComputedStyle(stage.querySelector('iframe')).colorScheme,
+                frameSrc: stage.querySelector('iframe').src,
+                error: getComputedStyle(stage.querySelector('.mika-avatar-unavailable')).backgroundColor
+            }));
+            await page.evaluate(() => {
+                if (document.documentElement.classList.contains('dark-theme')) window.LearnMoreTheme.toggle();
+            });
+            await page.waitForFunction(() =>
+                getComputedStyle(document.querySelector('.mika-avatar-stage')).backgroundColor === 'rgb(248, 250, 252)');
+            const light = await readTheme();
+            await page.evaluate(() => window.LearnMoreTheme.toggle());
+            await page.waitForFunction(() =>
+                getComputedStyle(document.querySelector('.mika-avatar-stage')).backgroundColor === 'rgb(30, 41, 59)');
+            const dark = await readTheme();
+            check(light.stage === 'rgb(248, 250, 252)' && dark.stage === 'rgb(30, 41, 59)', 'Mika stage follows the theme');
+            check(light.error === light.stage && dark.error === dark.stage, 'Mika error state follows the theme');
+            check(dark.frameScheme === 'light only' && light.frameSrc === dark.frameSrc, 'Mika iframe stays transparent without navigation');
+            await page.evaluate(() => window.LearnMoreTheme.toggle());
+            await page.close();
+        }
         for (const width of [390, 768, 991]) {
             const { page, errors } = await open('/Lyrics/Index?songUid=fixture-song', width);
             await page.waitForSelector('.video-sticky-stack iframe');
